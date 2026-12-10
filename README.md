@@ -2,7 +2,7 @@
 
 Organizador de archivos con GUI (egui), drag & drop real, dry-run, undo,
 deduplicación por hash SHA-256, **watch mode** (organización automática en vivo)
-y bandeja del sistema. Binario único de ~8 MB, sin dependencias externas.
+y bandeja del sistema. Binario único, sin dependencias externas.
 
 ## Uso
 
@@ -35,6 +35,20 @@ Torrents = ["torrent", "magnet"]
 Facturas = ["xml", "pdf"]
 ```
 
+También admite exclusiones por nombre (nunca se mueven):
+
+```toml
+[exclude]
+patterns = ["*factura*", "*backup*"]
+```
+
+### Integración con Windows
+
+Desde la GUI (sección *🪟 Integración con Windows*):
+- **Iniciar con Windows** — arranca oculto en la bandeja y ya vigilando.
+- **Clic derecho en carpeta: «Organizar con Organizador»** — menú contextual del explorador.
+- **Cerrar → bandeja** y **notificaciones** al organizar automáticamente.
+
 ### Modo CLI
 
 ```
@@ -45,6 +59,7 @@ organizador.exe C:\ruta --min-age 7        # solo archivos con más de 7 días
 organizador.exe C:\ruta --trash-dups       # duplicados a la papelera
 organizador.exe C:\ruta --no-dedup         # desactivar dedup por hash
 organizador.exe C:\ruta --undo             # deshacer la última corrida
+organizador.exe C:\ruta --no-pause         # para menú contextual / scripts
 ```
 
 > Con flags el programa se adjunta a la consola desde donde lo llames.
@@ -56,6 +71,8 @@ organizador.exe C:\ruta --undo             # deshacer la última corrida
 - Nunca mueve el propio ejecutable, ni su log, ni su config.
 - Colisiones de nombre se renombran `archivo (1).ext`; si dedup está activo y el
   contenido es idéntico, se omite (o se manda a la papelera).
+- No hashea archivos de más de 2 GB (el dedup los deja pasar con renombrado único).
+- El log de undo se poda a las últimas 50 corridas.
 
 ## Compilar y probar
 
@@ -63,4 +80,6 @@ organizador.exe C:\ruta --undo             # deshacer la última corrida
 cargo build --release
 cargo test
 ```
+
+Cada tag `v*` genera una release con el `.exe` compilado vía GitHub Actions.
 
