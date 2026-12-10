@@ -9,7 +9,9 @@ const MENU_KEY: &str = r"Software\Classes\Directory\shell\OrganizarDescargas";
 
 fn exe_path() -> Option<String> {
     let exe = std::env::current_exe().ok()?;
-    Some(format!("\"{}\"", exe.display()))
+    // --tray: el arranque de Windows abre oculto y vigilando; el doble-clic
+    // del usuario abre la ventana normal (ver main.rs).
+    Some(format!("\"{}\" --tray", exe.display()))
 }
 
 /// ¿Está activado el auto-arranque?

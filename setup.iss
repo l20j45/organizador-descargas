@@ -2,7 +2,7 @@
 ; Compilar con: ISCC setup.iss
 
 #define MyAppName "Organizador de Descargas"
-#define MyAppVersion "0.4.3"
+#define MyAppVersion "0.4.4"
 #define MyAppExe "organizar_descargas.exe"
 #define MyAppGuid "{3922A019-5059-430F-9329-52B24A658E29}"
 
@@ -87,15 +87,21 @@ var
 begin
   if CurStep = ssInstall then
   begin
+    // Aviso al usuario (solo en modo con asistente).
+    if not WizardSilent() then
+      MsgBox('Se cerrará el Organizador si está abierto y se eliminará por completo ' +
+             'la versión anterior antes de continuar con la instalación nueva.',
+             mbInformation, MB_OK);
+
+    // Cerrar la app si estuviera corriendo (bandeja).
+    Exec(ExpandConstant('{cmd}'), '/C taskkill /IM organizar_descargas.exe /F', '',
+         SW_HIDE, ewWaitUntilTerminated, Res);
+
     // Respaldo de la configuración personalizada antes de desinstalar.
     ConfigSrc := ExpandConstant('{app}\organizador.toml');
     ConfigBak := ExpandConstant('{tmp}\organizador.toml.bak');
     if FileExists(ConfigSrc) then
       CopyFile(ConfigSrc, ConfigBak, False);
-
-    // Cerrar la app si estuviera corriendo (bandeja).
-    Exec(ExpandConstant('{cmd}'), '/C taskkill /IM organizar_descargas.exe /F', '',
-         SW_HIDE, ewWaitUntilTerminated, Res);
 
     // Desinstalar la versión anterior en silencio, si existe.
     UnInst := StripQuotes(GetPrevUninstallString());
@@ -104,6 +110,11 @@ begin
       Exec(UnInst, '/VERYSILENT /NORESTART /SUPPRESSMSGBOXES', '',
            SW_SHOW, ewWaitUntilTerminated, Res);
     end;
+
+    // Borrado completo de los restos de la carpeta de instalación anterior.
+    Exec(ExpandConstant('{cmd}'),
+         Format('/C rmdir /S /Q "%s"', [ExpandConstant('{app}')]),
+         '', SW_HIDE, ewWaitUntilTerminated, Res);
   end;
 
   if CurStep = ssPostInstall then

@@ -107,9 +107,11 @@ struct App {
 }
 
 impl App {
-    fn new(mut st: GuiState, initial: Option<PathBuf>) -> Self {
-        let auto_watch = initial.is_none() && st.start_hidden;
-        let hide_on_start = initial.is_none() && st.start_hidden;
+    fn new(mut st: GuiState, initial: Option<PathBuf>, tray_mode: bool) -> Self {
+        // Modo bandeja (--tray, usado por el auto-arranque de Windows): arranca
+        // oculto y vigilando. El doble-clic normal siempre muestra la ventana.
+        let hide_on_start = tray_mode;
+        let auto_watch = tray_mode;
         if let Some(p) = &initial {
             st.path = p.to_string_lossy().to_string();
         }
@@ -955,7 +957,7 @@ impl eframe::App for App {
     }
 }
 
-pub fn run_gui(initial: Option<PathBuf>) -> eframe::Result {
+pub fn run_gui(initial: Option<PathBuf>, tray_mode: bool) -> eframe::Result {
     let st = load_state();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -969,7 +971,7 @@ pub fn run_gui(initial: Option<PathBuf>) -> eframe::Result {
     eframe::run_native(
         "Organizador de Descargas",
         options,
-        Box::new(move |_cc| Ok(Box::new(App::new(st, initial)))),
+        Box::new(move |_cc| Ok(Box::new(App::new(st, initial, tray_mode)))),
     )
 }
 

@@ -42,6 +42,8 @@ struct CliArgs {
     trash_dups: bool,
     undo: bool,
     no_pause: bool,
+    /// Solo GUI: abrir oculto en la bandeja y vigilando (lo usa el auto-arranque).
+    tray: bool,
     min_age: u64,
     paths: Vec<String>,
     has_flags: bool,
@@ -56,6 +58,7 @@ fn parse_args(args: &[String]) -> CliArgs {
         trash_dups: false,
         undo: false,
         no_pause: false,
+        tray: false,
         min_age: 0,
         paths: Vec::new(),
         has_flags: false,
@@ -92,6 +95,10 @@ fn parse_args(args: &[String]) -> CliArgs {
                 a.no_pause = true;
                 a.has_flags = true;
             }
+            // Flag solo de GUI: no activa el modo consola.
+            "--tray" => {
+                a.tray = true;
+            }
             "--min-age" => {
                 a.min_age = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
                 a.has_flags = true;
@@ -109,7 +116,7 @@ fn main() {
     // Sin flags -> GUI (doble clic o arrastrar carpeta sobre el .exe).
     if !cli.has_flags {
         let initial = cli.paths.first().map(PathBuf::from);
-        let _ = gui::run_gui(initial);
+        let _ = gui::run_gui(initial, cli.tray);
         return;
     }
 
