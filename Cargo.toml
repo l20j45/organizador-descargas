@@ -1,6 +1,6 @@
 [package]
 name = "organizar_descargas"
-version = "0.4.5"
+version = "0.4.6"
 edition = "2021"
 
 [dependencies]
@@ -22,7 +22,7 @@ notify-rust = "4"
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_System_Console"] }
+windows-sys = { version = "0.59", features = ["Win32_System_Console", "Win32_System_Threading", "Win32_Foundation", "Win32_Security"] }
 winreg = "0.56"
 
 [build-dependencies]

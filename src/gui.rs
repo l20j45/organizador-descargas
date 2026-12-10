@@ -14,6 +14,59 @@ use crate::winreg as registry;
 const WATCH_QUIET: Duration = Duration::from_secs(2);
 const WATCH_COOLDOWN: Duration = Duration::from_secs(5);
 
+// ---------- Instancia única ----------
+// La primera instancia crea un evento con nombre y escucha; si alguien abre
+// el programa de nuevo, ese segundo proceso solo señala el evento (la primera
+// ventana se muestra/enfoca) y sale. Así nunca hay dos apps corriendo.
+#[cfg(windows)]
+fn become_primary_or_signal_show(show_tx: std::sync::mpsc::Sender<()>) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, OpenEventW, SetEvent, WaitForSingleObject, INFINITE,
+    };
+    // SYNCHRONIZE (0x00100000) | EVENT_MODIFY_STATE (0x0002)
+    const EVENT_ACCESS: u32 = 0x0010_0002;
+    // HANDLE crudo no es Send: envoltorio mínimo para moverlo al hilo oyente.
+    #[repr(transparent)]
+    struct SendHandle(*mut core::ffi::c_void);
+    unsafe impl Send for SendHandle {}
+    unsafe {
+        use windows_sys::Win32::Foundation::*;
+
+        let mut name: Vec<u16> =
+            "Local\\OrganizadorDescargasShow\0".encode_utf16().collect();
+        let h = CreateEventW(std::ptr::null(), 0, 0, name.as_ptr());
+        if h.is_null() {
+            return true; // si falla algo del API, fallar abierto
+        }
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            let open = OpenEventW(EVENT_ACCESS, 0, name.as_ptr());
+            if !open.is_null() {
+                SetEvent(open);
+                CloseHandle(open);
+            }
+            CloseHandle(h);
+            return false; // ya hay otra instancia
+        }
+
+        // Instancia primaria: escuchar la señal en segundo plano.
+        let h_atomic = std::sync::atomic::AtomicIsize::new(h as isize);
+        std::thread::spawn(move || {
+            let h = h_atomic.load(std::sync::atomic::Ordering::Relaxed);
+            loop {
+                unsafe { WaitForSingleObject(h as *mut core::ffi::c_void, INFINITE) };
+                let _ = show_tx.send(());
+            }
+        });
+        true
+    }
+}
+
+#[cfg(not(windows))]
+fn become_primary_or_signal_show(_show_tx: std::sync::mpsc::Sender<()>) -> bool {
+    true
+}
+
 enum JobResult {
     Done(Report),
     Undo(String),
@@ -104,10 +157,12 @@ struct App {
     autostart_checked: bool,
     ctxmenu_checked: bool,
     job_auto: bool,
+    /// Señal de "otra instancia pidió mostrar la ventana".
+    show_rx: Option<Receiver<()>>,
 }
 
 impl App {
-    fn new(mut st: GuiState, initial: Option<PathBuf>, tray_mode: bool) -> Self {
+    fn new(mut st: GuiState, initial: Option<PathBuf>, tray_mode: bool, show_rx: Option<Receiver<()>>) -> Self {
         // Modo bandeja (--tray, usado por el auto-arranque de Windows): arranca
         // oculto y vigilando. El doble-clic normal siempre muestra la ventana.
         let hide_on_start = tray_mode;
@@ -120,10 +175,11 @@ impl App {
                 .map(|d| d.to_string_lossy().to_string())
                 .unwrap_or_default();
         }
-        if !st.dry_run && !st.recursive && !st.by_date && st.min_age_days == 0 {
+        if !st.dry_run && !st.recursive && !st.by_date && st.min_age_days == 0 && !st.close_to_tray {
             // Primera ejecución: valores iniciales razonables.
             st.dry_run = true;
             st.dedup = true;
+            st.close_to_tray = true;
         }
 
         Self {
@@ -153,6 +209,7 @@ impl App {
             autostart_checked: registry::is_autostart_enabled(),
             ctxmenu_checked: registry::is_context_menu_enabled(),
             job_auto: false,
+            show_rx,
         }
     }
 
@@ -207,6 +264,14 @@ impl App {
         }
         if let Some(item) = &self.watch_item {
             item.set_checked(on);
+        }
+        // El icono de la bandeja refleja el estado de la vigilancia.
+        if let Some(t) = &self.tray {
+            let _ = t.set_tooltip(Some(if on {
+                "Organizador — 👁 vigilando cambios".to_string()
+            } else {
+                "Organizador de Descargas".to_string()
+            }));
         }
     }
 
@@ -293,7 +358,20 @@ impl App {
 
     fn poll_tray(&mut self, ctx: &egui::Context) {
         use tray_icon::menu::MenuEvent;
+        use tray_icon::TrayIconEvent;
         let mut action: Option<u8> = None; // 0=show 1=hide 2=organize 3=watch 4=quit
+
+        // Clic izquierdo en el icono: mostrar/enfocar la ventana.
+        while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+            if matches!(
+                ev,
+                TrayIconEvent::Click { button: tray_icon::MouseButton::Left, .. }
+                    | TrayIconEvent::DoubleClick { button: tray_icon::MouseButton::Left, .. }
+            ) {
+                action = Some(0);
+            }
+        }
+
         while let Ok(ev) = MenuEvent::receiver().try_recv() {
             let Some(ids) = self.tray_ids.as_ref() else { continue };
             if ev.id == ids.show {
@@ -330,6 +408,15 @@ impl App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
             _ => {}
+        }
+    }
+
+    fn poll_show(&mut self, ctx: &egui::Context) {
+        if let Some(rx) = &self.show_rx {
+            if rx.try_recv().is_ok() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
         }
     }
 
@@ -440,23 +527,16 @@ impl App {
             self.cooldown_until = Instant::now() + WATCH_COOLDOWN;
             match r {
                 JobResult::Done(rep) => {
-                    // Notificación solo para corridas automáticas del watch mode.
-                    if self.job_auto
-                        && self.st.notify
-                        && !rep.dry_run
-                        && rep.moved.len() + rep.folders_moved > 0
-                    {
-                        send_notification(
-                            "Organizador de Descargas",
-                            &format!(
-                                "✅ Se organizaron {} archivos y {} carpetas",
-                                rep.moved.len(),
-                                rep.folders_moved
-                            ),
-                        );
-                    }
                     self.summary = Some(summarize(&rep));
                     self.report = Some(rep);
+                    // Toast con el resumen en cada corrida (visible aunque la
+                    // ventana o el navegador fallen). El watch mode lo usa
+                    // para avisar lo que organizó automáticamente.
+                    if self.st.notify {
+                        if let Some(s) = &self.summary {
+                            send_notification("Organizador de Descargas", s);
+                        }
+                    }
                     // Abrir el reporte HTML en el navegador (solo corridas manuales;
                     // el watch mode no abre ventanas cada pocos minutos).
                     if !self.job_auto {
@@ -622,6 +702,7 @@ impl eframe::App for App {
 
         self.ensure_tray();
         self.poll_tray(ctx);
+        self.poll_show(ctx);
         self.poll_jobs();
 
         // ---- Drag & drop de archivos/carpetas desde el explorador ----
@@ -969,6 +1050,14 @@ impl eframe::App for App {
 }
 
 pub fn run_gui(initial: Option<PathBuf>, tray_mode: bool) -> eframe::Result {
+    let (show_tx, show_rx) = channel();
+
+    // Instancia única: si ya había una, la señalamos para que muestre su
+    // ventana y este proceso termina.
+    if !become_primary_or_signal_show(show_tx) {
+        return Ok(());
+    }
+
     let st = load_state();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -982,7 +1071,7 @@ pub fn run_gui(initial: Option<PathBuf>, tray_mode: bool) -> eframe::Result {
     eframe::run_native(
         "Organizador de Descargas",
         options,
-        Box::new(move |_cc| Ok(Box::new(App::new(st, initial, tray_mode)))),
+        Box::new(move |_cc| Ok(Box::new(App::new(st, initial, tray_mode, Some(show_rx))))),
     )
 }
 
