@@ -2,7 +2,7 @@
 ; Compilar con: ISCC setup.iss
 
 #define MyAppName "Organizador de Descargas"
-#define MyAppVersion "0.4.2"
+#define MyAppVersion "0.4.3"
 #define MyAppExe "organizar_descargas.exe"
 #define MyAppGuid "{3922A019-5059-430F-9329-52B24A658E29}"
 
@@ -55,3 +55,62 @@ Filename: "{app}\{#MyAppExe}"; Description: "Ejecutar {#MyAppName} ahora"; \
 ; El log y la config viven junto al exe; se limpian al desinstalar.
 Type: filesandordirs; Name: "{app}\.organizador_log.jsonl"
 Type: filesandordirs; Name: "{app}\organizador.toml"
+
+[Code]
+// Si ya hay una instalación previa (mismo AppId), devuelve su desinstalador.
+function GetPrevUninstallString: String;
+var
+  UnInstPath: String;
+  UnInstStr: String;
+begin
+  Result := '';
+  // Ruta literal: los GUID con llaves no deben pasar por ExpandConstant.
+  UnInstPath := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{3922A019-5059-430F-9329-52B24A658E29}_is1';
+  if RegQueryStringValue(HKCU, UnInstPath, 'UninstallString', UnInstStr) then
+    Result := UnInstStr
+  else if RegQueryStringValue(HKLM, UnInstPath, 'UninstallString', UnInstStr) then
+    Result := UnInstStr;
+end;
+
+function StripQuotes(const S: String): String;
+begin
+  Result := S;
+  if (Length(Result) >= 2) and (Result[1] = '"') and (Result[Length(Result)] = '"') then
+    Result := Copy(Result, 2, Length(Result) - 2);
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  UnInst: String;
+  Res: Integer;
+  ConfigSrc, ConfigBak: String;
+begin
+  if CurStep = ssInstall then
+  begin
+    // Respaldo de la configuración personalizada antes de desinstalar.
+    ConfigSrc := ExpandConstant('{app}\organizador.toml');
+    ConfigBak := ExpandConstant('{tmp}\organizador.toml.bak');
+    if FileExists(ConfigSrc) then
+      CopyFile(ConfigSrc, ConfigBak, False);
+
+    // Cerrar la app si estuviera corriendo (bandeja).
+    Exec(ExpandConstant('{cmd}'), '/C taskkill /IM organizar_descargas.exe /F', '',
+         SW_HIDE, ewWaitUntilTerminated, Res);
+
+    // Desinstalar la versión anterior en silencio, si existe.
+    UnInst := StripQuotes(GetPrevUninstallString());
+    if (UnInst <> '') and (Pos('unins', LowerCase(UnInst)) > 0) then
+    begin
+      Exec(UnInst, '/VERYSILENT /NORESTART /SUPPRESSMSGBOXES', '',
+           SW_SHOW, ewWaitUntilTerminated, Res);
+    end;
+  end;
+
+  if CurStep = ssPostInstall then
+  begin
+    // Restaurar la configuración respaldada.
+    ConfigBak := ExpandConstant('{tmp}\organizador.toml.bak');
+    if FileExists(ConfigBak) then
+      CopyFile(ConfigBak, ExpandConstant('{app}\organizador.toml'), False);
+  end;
+end;

@@ -313,6 +313,8 @@ pub struct Report {
     pub moved: Vec<FileStat>,
     /// Detalle de movimientos (ejecutados o planeados en dry-run).
     pub moves: Vec<PlanRow>,
+    /// Ruta del reporte HTML generado en la carpeta objetivo.
+    pub html_path: Option<String>,
     pub folders_moved: usize,
     /// Duplicados omitidos: (nombre, ruta original).
     pub duplicates: Vec<(String, PathBuf)>,
@@ -1063,10 +1065,20 @@ pub fn run(target: &Path, opts: &Options, progress: Option<Progress>) -> Report 
 
     moved.sort_by(|a, b| b.size.cmp(&a.size));
 
+    // Reporte HTML persistente en la carpeta objetivo (se abre desde la GUI).
+    let html_path = match save_html_report_for_run(target, &moved, &rows, &duplicates, &errors, opts.dry_run) {
+        Ok(p) => Some(p),
+        Err(e) => {
+            errors.push(format!("No se pudo generar el reporte HTML: {}", e));
+            None
+        }
+    };
+
     Report {
         dry_run: opts.dry_run,
         moved,
         moves: rows,
+        html_path,
         folders_moved,
         duplicates,
         trashed,
@@ -1173,7 +1185,163 @@ pub fn undo_last_run(target: &Path) -> Result<(usize, Vec<String>), String> {
     Ok((done, errors))
 }
 
-// ============================ REPORTE ============================
+// ============================ REPORTE HTML ============================
+
+fn esc(s: &str) -> String {
+    s.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+const MAX_HTML_ROWS: usize = 1000;
+
+/// Genera el reporte HTML completo y lo guarda como archivo oculto
+/// en la carpeta objetivo (empieza con punto, así que el organizador
+/// nunca lo toca).
+pub fn save_html_report_for_run(
+    target: &Path,
+    moved: &[FileStat],
+    rows: &[PlanRow],
+    duplicates: &[(String, PathBuf)],
+    errors: &[String],
+    dry_run: bool,
+) -> Result<String, String> {
+    let html = html_report(target, moved, rows, duplicates, errors, dry_run);
+    let path = target.join(".organizador_reporte.html");
+    fs::write(&path, html).map_err(|e| e.to_string())?;
+    Ok(path.to_string_lossy().to_string())
+}
+
+fn html_report(
+    target: &Path,
+    moved: &[FileStat],
+    rows: &[PlanRow],
+    duplicates: &[(String, PathBuf)],
+    errors: &[String],
+    dry_run: bool,
+) -> String {
+    let moved_size: u64 = moved.iter().map(|f| f.size).sum();
+    let folders = rows.iter().filter(|r| r.is_dir).count();
+    let modo = if dry_run { "SIMULACIÓN — nada se movió" } else { "EJECUTADO" };
+    let ahora = Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+
+    let mut out = String::with_capacity(64 * 1024);
+    out.push_str("<!doctype html>\n<html lang=\"es\">\n<head>\n<meta charset=\"utf-8\">\n");
+    out.push_str("<title>Organizador — Reporte</title>\n<style>\n");
+    out.push_str(
+        "body{font-family:'Segoe UI',system-ui,sans-serif;background:#f4f6f8;color:#1e2733;margin:24px}\n\
+         h1{font-size:22px;margin:0 0 4px} h2{font-size:16px;margin:26px 0 8px;border-bottom:2px solid #e2e7ec;padding-bottom:4px}\n\
+         .sub{color:#66707c;font-size:13px;margin-bottom:18px}\n\
+         .modo{display:inline-block;padding:3px 10px;border-radius:12px;font-size:12px;font-weight:600;color:#fff}\n\
+         .sim{background:#2f80ed}.ejec{background:#27ae60}\n\
+         .cards{display:flex;gap:12px;flex-wrap:wrap;margin:14px 0}\n\
+         .card{background:#fff;border:1px solid #e2e7ec;border-radius:10px;padding:12px 18px;min-width:130px}\n\
+         .card b{display:block;font-size:22px;color:#2d3748}\n\
+         .card span{font-size:12px;color:#66707c}\n\
+         table{border-collapse:collapse;width:100%;background:#fff;font-size:13px}\n\
+         th{background:#eef2f6;text-align:left;padding:7px 10px;border-bottom:2px solid #d9e1e8}\n\
+         td{padding:6px 10px;border-bottom:1px solid #eef1f4;word-break:break-all}\n\
+         tr:hover td{background:#f7fafc}\n\
+         .cat{display:inline-block;padding:1px 8px;border-radius:10px;background:#e3f2fd;color:#1565c0;font-size:12px;font-weight:600}\n\
+         ul{padding-left:20px;font-size:13px} li{margin:3px 0}\n\
+         .ok{color:#27ae60}.warn{color:#e67e22}.err{color:#c0392b}\n\
+         code{background:#eef2f6;padding:1px 5px;border-radius:4px;font-size:12px}\n",
+    );
+    out.push_str("</style>\n</head>\n<body>\n");
+
+    // ---- Encabezado ----
+    out.push_str(&format!(
+        "<h1>🗂 Organizador de Descargas</h1>\n<div class=\"sub\">Carpeta: <code>{}</code> · {} · <span class=\"modo {}\">{}</span></div>\n",
+        esc(&target.display().to_string()),
+        ahora,
+        if dry_run { "sim" } else { "ejec" },
+        modo
+    ));
+
+    // ---- Tarjetas de resumen ----
+    out.push_str("<div class=\"cards\">");
+    let cards = [
+        (moved.len().to_string(), "archivos".to_string()),
+        (folders.to_string(), "carpetas".to_string()),
+        (format_size(moved_size).trim().to_string(), "tamaño a mover".to_string()),
+        (duplicates.len().to_string(), "duplicados".to_string()),
+        (errors.len().to_string(), "errores".to_string()),
+    ];
+    for (v, l) in cards {
+        out.push_str(&format!("<div class=\"card\"><b>{}</b><span>{}</span></div>", esc(&v), l));
+    }
+    out.push_str("</div>\n");
+
+    // ---- Movimientos ----
+    out.push_str(&format!(
+        "<h2>📋 {} movimientos ({}{})</h2>\n<table><tr><th>Categoría</th><th>Tamaño</th><th>Origen</th><th></th><th>Destino</th></tr>\n",
+        if dry_run { "Se moverían" } else { "Movimientos" },
+        rows.len(),
+        if rows.len() > MAX_HTML_ROWS { format!(" se muestran {})", MAX_HTML_ROWS) } else { String::new() }
+    ));
+    for (i, r) in rows.iter().enumerate() {
+        if i >= MAX_HTML_ROWS {
+            out.push_str(&format!(
+                "<tr><td colspan=\"5\" style=\"color:#66707c\">… y {} más (ver la carpeta)</td></tr>\n",
+                rows.len() - MAX_HTML_ROWS
+            ));
+            break;
+        }
+        out.push_str(&format!(
+            "<tr><td><span class=\"cat\">{}</span></td><td>{}</td><td>{}</td><td>→</td><td>{}</td></tr>\n",
+            esc(&r.category),
+            esc(format_size(r.size).trim()),
+            esc(&r.from),
+            esc(&r.to)
+        ));
+    }
+    out.push_str("</table>\n");
+
+    // ---- Duplicados ----
+    if !duplicates.is_empty() {
+        out.push_str("<h2>♻ Duplicados omitidos (mismo contenido)</h2>\n<ul>\n");
+        for (name, _) in duplicates.iter().take(100) {
+            out.push_str(&format!("<li>{}</li>\n", esc(name)));
+        }
+        if duplicates.len() > 100 {
+            out.push_str(&format!("<li class=\"warn\">… y {} más</li>\n", duplicates.len() - 100));
+        }
+        out.push_str("</ul>\n");
+    }
+
+    // ---- Errores ----
+    if !errors.is_empty() {
+        out.push_str("<h2 class=\"err\">⚠ Errores / archivos en uso</h2>\n<ul>\n");
+        for e in errors.iter().take(100) {
+            out.push_str(&format!("<li class=\"err\">{}</li>\n", esc(e)));
+        }
+        out.push_str("</ul>\n");
+    }
+
+    // ---- Top pesados ----
+    if !moved.is_empty() {
+        out.push_str("<h2>🏋 Top 10 archivos más pesados</h2>\n<table><tr><th>#</th><th>Tamaño</th><th>Fecha</th><th>Archivo</th><th>Categoría</th></tr>\n");
+        for (i, f) in moved.iter().take(10).enumerate() {
+            out.push_str(&format!(
+                "<tr><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td><span class=\"cat\">{}</span></td></tr>\n",
+                i + 1,
+                esc(format_size(f.size).trim()),
+                f.date.format("%Y-%m-%d"),
+                esc(&f.name),
+                esc(&f.category)
+            ));
+        }
+        out.push_str("</table>\n");
+    }
+
+    // ---- Peso por categoría ----
+    out.push_str(&format!(
+        "<div class=\"sub\" style=\"margin-top:20px\">Generado por Organizador de Descargas · archivo oculto <code>.organizador_reporte.html</code>, se regenera en cada análisis.</div>\n"
+    ));
+
+    out.push_str("</body>\n</html>\n");
+    out
+}
+
+// ============================ REPORTE DE TEXTO ============================
 
 pub fn format_report(rep: &Report) -> Vec<String> {
     let mut lines = Vec::new();

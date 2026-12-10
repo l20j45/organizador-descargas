@@ -73,6 +73,8 @@ struct App {
     /// Contexto de egui para poder ocultar/mostrar la ventana desde on_close_event.
     ctx: Option<egui::Context>,
     force_quit: bool,
+    /// Ocultar la ventana tras el primer frame (arranque oculto).
+    hide_on_start: bool,
     /// Auto-vigilar en la primera actualización (arranque oculto).
     auto_watch_pending: bool,
     initialized: bool,
@@ -107,6 +109,7 @@ struct App {
 impl App {
     fn new(mut st: GuiState, initial: Option<PathBuf>) -> Self {
         let auto_watch = initial.is_none() && st.start_hidden;
+        let hide_on_start = initial.is_none() && st.start_hidden;
         if let Some(p) = &initial {
             st.path = p.to_string_lossy().to_string();
         }
@@ -125,6 +128,7 @@ impl App {
             st,
             ctx: None,
             force_quit: false,
+            hide_on_start,
             auto_watch_pending: auto_watch,
             initialized: false,
             running: false,
@@ -451,6 +455,15 @@ impl App {
                     }
                     self.summary = Some(summarize(&rep));
                     self.report = Some(rep);
+                    // Abrir el reporte HTML en el navegador (solo corridas manuales;
+                    // el watch mode no abre ventanas cada pocos minutos).
+                    if !self.job_auto {
+                        if let Some(p) = &self.report.as_ref().and_then(|r| r.html_path.clone()) {
+                            let _ = std::process::Command::new("cmd")
+                                .args(["/C", "start", "", p])
+                                .spawn();
+                        }
+                    }
                 }
                 JobResult::Undo(msg) => {
                     self.message = Some(msg);
@@ -585,7 +598,14 @@ impl eframe::App for App {
             self.ctx = Some(ctx.clone());
         }
 
-        // Arranque oculto: activar la vigilancia en el primer frame.
+        // Arranque oculto: se oculta DESPUÉS del primer frame para garantizar
+        // que el bucle de la GUI arranque (ventana, bandeja y vigilancia vivos).
+        if self.hide_on_start {
+            self.hide_on_start = false;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
+        // Auto-vigilar en el primer frame.
         if self.auto_watch_pending {
             self.auto_watch_pending = false;
             self.initialized = true;
@@ -937,14 +957,12 @@ impl eframe::App for App {
 
 pub fn run_gui(initial: Option<PathBuf>) -> eframe::Result {
     let st = load_state();
-    let start_hidden = st.start_hidden && initial.is_none();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Organizador de Descargas")
             .with_inner_size([900.0, 780.0])
             .with_drag_and_drop(true)
-            .with_icon(load_window_icon())
-            .with_visible(!start_hidden),
+            .with_icon(load_window_icon()),
         ..Default::default()
     };
 
