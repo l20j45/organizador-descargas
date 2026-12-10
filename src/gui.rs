@@ -1043,6 +1043,10 @@ impl eframe::App for App {
 
         self.poll_watch(ctx);
 
+        // Repaint periódico SIEMPRE: con la ventana oculta en la bandeja es lo
+        // único que mantiene vivos el polling del icono, el menú y los jobs.
+        ctx.request_repaint_after(Duration::from_millis(300));
+
         if self.running {
             ctx.request_repaint_after(Duration::from_millis(100));
         }

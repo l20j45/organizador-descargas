@@ -2,7 +2,7 @@
 ; Compilar con: ISCC setup.iss
 
 #define MyAppName "Organizador de Descargas"
-#define MyAppVersion "0.4.6"
+#define MyAppVersion "0.4.7"
 #define MyAppExe "organizar_descargas.exe"
 #define MyAppGuid "{3922A019-5059-430F-9329-52B24A658E29}"
 
@@ -125,3 +125,5 @@ begin
       CopyFile(ConfigBak, ExpandConstant('{app}\organizador.toml'), False);
   end;
 end;
+
+

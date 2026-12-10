@@ -1,6 +1,6 @@
 [package]
 name = "organizar_descargas"
-version = "0.4.6"
+version = "0.4.7"
 edition = "2021"
 
 [dependencies]
@@ -31,3 +31,4 @@ winresource = "0.1"
 [profile.release]
 opt-level = 2
 lto = true
+

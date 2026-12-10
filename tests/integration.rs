@@ -184,7 +184,11 @@ fn registro_windows() {
         cond()
     }
 
+    // El valor actual del auto-arranque es del USUARIO: se guarda y se
+    // restaura tal cual (el test corre con el exe de prueba y NO debe dejar
+    // su ruta en el registro).
     let antes_auto = winreg::is_autostart_enabled();
+    let valor_original = winreg::autostart_value();
     winreg::set_autostart(true).unwrap();
     assert!(winreg::is_autostart_enabled());
     winreg::set_autostart(false).unwrap();
@@ -197,6 +201,6 @@ fn registro_windows() {
     assert!(espera(|| !winreg::is_context_menu_enabled()));
 
     // Restaurar el estado inicial del usuario.
+    winreg::restore_autostart_value(antes_auto, valor_original);
     winreg::set_context_menu(antes_menu).unwrap();
-    winreg::set_autostart(antes_auto).unwrap();
 }

@@ -14,6 +14,33 @@ fn exe_path() -> Option<String> {
     Some(format!("\"{}\" --tray", exe.display()))
 }
 
+/// Valor actual del auto-arranque (para respaldarlo/restaurarlo en tests).
+pub fn autostart_value() -> Option<String> {
+    let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+    hkcu.open_subkey(RUN_KEY)
+        .and_then(|k| k.get_value::<String, _>(APP_NAME))
+        .ok()
+}
+
+/// Restaura el valor de auto-arranque (usado por los tests).
+pub fn restore_autostart_value(enabled: bool, value: Option<String>) {
+    let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+    if let Ok(key) = hkcu.open_subkey_with_flags(
+        RUN_KEY,
+        winreg::enums::KEY_WRITE | winreg::enums::KEY_READ,
+    ) {
+        match value {
+            Some(v) => {
+                let _ = key.set_value(APP_NAME, &v.as_str());
+            }
+            None => {
+                let _ = key.delete_value(APP_NAME);
+            }
+        }
+    }
+    let _ = enabled;
+}
+
 /// ¿Está activado el auto-arranque?
 pub fn is_autostart_enabled() -> bool {
     let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
