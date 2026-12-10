@@ -20,7 +20,6 @@ const WATCH_COOLDOWN: Duration = Duration::from_secs(5);
 // ventana se muestra/enfoca) y sale. Así nunca hay dos apps corriendo.
 #[cfg(windows)]
 fn become_primary_or_signal_show(show_tx: std::sync::mpsc::Sender<()>) -> bool {
-    use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
         CreateEventW, OpenEventW, SetEvent, WaitForSingleObject, INFINITE,
     };
@@ -509,10 +508,18 @@ impl App {
             let rx = self.result_rx.as_ref().unwrap();
             loop {
                 match rx.try_recv() {
-                    Ok(r) => result = Some(r),
+                    Ok(r) => {
+                        // Procesar un resultado por frame; NUNCA dejar que un
+                        // Disconnected posterior lo pise (eso borraba el
+                        // reporte y por eso la GUI "no mostraba nada").
+                        result = Some(r);
+                        break;
+                    }
                     Err(std::sync::mpsc::TryRecvError::Empty) => break,
                     Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                        result = Some(JobResult::Dead);
+                        if result.is_none() {
+                            result = Some(JobResult::Dead);
+                        }
                         break;
                     }
                 }
@@ -657,8 +664,7 @@ fn send_notification(summary: &str, body: &str) {
         .show();
 }
 
-fn open_html(path: &str) {
-    // explorer.exe respeta la asociación de archivos de forma fiable,
+fn open_html(path: &str) {    // explorer.exe respeta la asociación de archivos de forma fiable,
     // incluso con nombres de archivo que empiezan por punto.
     let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
 }
@@ -721,6 +727,7 @@ impl eframe::App for App {
         }
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             ui.vertical(|ui| {
                 ui.add_space(8.0);
                 ui.heading("🗂 Organizador de Descargas");
@@ -761,7 +768,28 @@ impl eframe::App for App {
                         .small()
                         .weak(),
                 );
-                ui.add_space(8.0);
+                ui.add_space(4.0);
+
+                // ---- Banner de resumen de la última corrida (siempre arriba) ----
+                if let Some(s) = &self.summary {
+                    let color = if s.starts_with("✅") {
+                        egui::Color32::from_rgb(90, 205, 110)
+                    } else if s.starts_with("🔍") {
+                        egui::Color32::from_rgb(120, 180, 255)
+                    } else {
+                        egui::Color32::YELLOW
+                    };
+                    egui::Frame::default()
+                        .fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 8))
+                        .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.6)))
+                        .rounding(6.0)
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(egui::RichText::new(s).color(color).size(14.0));
+                        });
+                    ui.add_space(4.0);
+                }
 
                 // ---- Opciones ----
                 let mut st = self.st.clone();
@@ -933,27 +961,6 @@ impl eframe::App for App {
                     ui.label(egui::RichText::new(msg).color(egui::Color32::LIGHT_BLUE));
                 }
 
-                // ---- Banner de resumen de la última corrida ----
-                if let Some(s) = &self.summary {
-                    ui.add_space(8.0);
-                    let color = if s.starts_with("✅") {
-                        egui::Color32::from_rgb(90, 205, 110)
-                    } else if s.starts_with("🔍") {
-                        egui::Color32::from_rgb(120, 180, 255)
-                    } else {
-                        egui::Color32::YELLOW
-                    };
-                    egui::Frame::default()
-                        .fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 8))
-                        .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.6)))
-                        .rounding(6.0)
-                        .inner_margin(egui::Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.set_width(ui.available_width());
-                            ui.label(egui::RichText::new(s).color(color).size(14.0));
-                        });
-                }
-
                 // ---- Reporte ----
                 if let Some(rep) = &self.report {
                     ui.add_space(12.0);
@@ -980,15 +987,14 @@ impl eframe::App for App {
                         }
                     });
 
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        // ---- Tabla de movimientos ----
-                        let n_moves = rep.moves.len();
-                        egui::CollapsingHeader::new(format!("📊 Movimientos ({})", n_moves))
-                            .default_open(true)
-                            .show(ui, |ui| {
-                                egui::Grid::new("tabla_movimientos")
-                                    .striped(true)
-                                    .show(ui, |ui| {
+                    // ---- Tabla de movimientos (el ScrollArea exterior se encarga del scroll) ----
+                    let n_moves = rep.moves.len();
+                    egui::CollapsingHeader::new(format!("📊 Movimientos ({})", n_moves))
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            egui::Grid::new("tabla_movimientos")
+                                .striped(true)
+                                .show(ui, |ui| {
                                         ui.strong("Cat.");
                                         ui.strong("Tamaño");
                                         ui.strong("Origen");
@@ -1036,8 +1042,8 @@ impl eframe::App for App {
                                         .size(12.0),
                                 );
                             });
-                    });
                 }
+            });
             });
         });
 
@@ -1089,4 +1095,17 @@ fn load_window_icon() -> egui::IconData {
     }
 }
 
+
+
+#[cfg(test)]
+#[ignore = "prueba manual local: puede colgar si notify-rust se bloquea"]
+#[test]
+fn toast_no_hang() {
+    use std::time::Instant;
+    let inicio = Instant::now();
+    send_notification("Organizador test", "prueba de hang");
+    let t = inicio.elapsed();
+    println!("toast tardó {:?}", t);
+    assert!(t < Duration::from_secs(15), "notify-rust colgó: {:?}", t);
+}
 
