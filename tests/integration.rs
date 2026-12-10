@@ -170,15 +170,33 @@ fn filetime_set(p: &std::path::Path, t: std::time::SystemTime) {
 #[test]
 fn registro_windows() {
     use organizar_descargas::winreg;
+    use std::time::Duration;
+
+    // La eliminación de claves/valores del registro puede completarse de forma
+    // asíncrona: reintentar la verificación un momento.
+    fn espera(cond: impl Fn() -> bool) -> bool {
+        for _ in 0..20 {
+            if cond() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        cond()
+    }
+
     let antes_auto = winreg::is_autostart_enabled();
     winreg::set_autostart(true).unwrap();
     assert!(winreg::is_autostart_enabled());
     winreg::set_autostart(false).unwrap();
-    assert_eq!(winreg::is_autostart_enabled(), antes_auto);
+    assert!(espera(|| !winreg::is_autostart_enabled()));
 
     let antes_menu = winreg::is_context_menu_enabled();
     winreg::set_context_menu(true).unwrap();
-    assert!(winreg::is_context_menu_enabled());
+    assert!(espera(|| winreg::is_context_menu_enabled()));
     winreg::set_context_menu(false).unwrap();
-    assert_eq!(winreg::is_context_menu_enabled(), antes_menu);
+    assert!(espera(|| !winreg::is_context_menu_enabled()));
+
+    // Restaurar el estado inicial del usuario.
+    winreg::set_context_menu(antes_menu).unwrap();
+    winreg::set_autostart(antes_auto).unwrap();
 }

@@ -81,6 +81,7 @@ struct App {
     progress_rx: Option<Receiver<(usize, usize)>>,
     progress: Option<(usize, usize)>,
     report: Option<Report>,
+    summary: Option<String>,
     message: Option<String>,
     table_filter: String,
 
@@ -131,6 +132,7 @@ impl App {
             progress_rx: None,
             progress: None,
             report: None,
+            summary: None,
             message: None,
             table_filter: String::new(),
             watching: false,
@@ -348,6 +350,8 @@ impl App {
         self.progress = Some((0, 0));
         self.running = true;
         self.message = None;
+        self.summary = None;
+        self.report = None;
 
         std::thread::spawn(move || {
             let cb = move |d: usize, t: usize| {
@@ -364,6 +368,8 @@ impl App {
         self.result_rx = Some(rx);
         self.running = true;
         self.message = None;
+        self.summary = None;
+        self.report = None;
 
         std::thread::spawn(move || {
             let msg = match organizer::undo_last_run(&target) {
@@ -443,11 +449,13 @@ impl App {
                             ),
                         );
                     }
+                    self.summary = Some(summarize(&rep));
                     self.report = Some(rep);
                 }
                 JobResult::Undo(msg) => {
                     self.message = Some(msg);
                     self.report = None;
+                    self.summary = None;
                 }
                 JobResult::Dead => {}
             }
@@ -479,6 +487,70 @@ fn tray_icon_rgba() -> Vec<u8> {
         }
     }
     rgba
+}
+
+/// Mensaje de resumen para el banner tras cada corrida.
+fn summarize(rep: &Report) -> String {
+    let moved_size: u64 = rep.moves.iter().map(|r| r.size).sum();
+    let total = organizer::format_size(moved_size).trim().to_string();
+
+    if rep.moved.is_empty() && rep.folders_moved == 0 {
+        if rep.duplicates.is_empty() && rep.skipped_young == 0 && rep.excluded == 0 {
+            return "ℹ No hay nada que organizar: la carpeta ya está en orden (solo quedan carpetas de categorías).".to_string();
+        }
+        let mut r = "ℹ No hay movimientos que hacer.".to_string();
+        if rep.skipped_young > 0 {
+            r.push_str(&format!(" {} archivos son más nuevos que la antigüedad mínima.", rep.skipped_young));
+        }
+        if rep.excluded > 0 {
+            r.push_str(&format!(" {} coinciden con patrones de exclusión.", rep.excluded));
+        }
+        if !rep.duplicates.is_empty() {
+            r.push_str(&format!(" {} duplicados ya están organizados.", rep.duplicates.len()));
+        }
+        return r;
+    }
+
+    let mut out = if rep.dry_run {
+        format!(
+            "🔍 Simulación completada: se moverían {} archivos y {} carpetas ({}).",
+            rep.moved.len(),
+            rep.folders_moved,
+            total
+        )
+    } else {
+        format!(
+            "✅ Listo: {} archivos y {} carpetas organizados ({}).",
+            rep.moved.len(),
+            rep.folders_moved,
+            total
+        )
+    };
+
+    let mut extras: Vec<String> = Vec::new();
+    if !rep.duplicates.is_empty() {
+        extras.push(format!(
+            "{} duplicados {}",
+            rep.duplicates.len(),
+            if rep.trashed > 0 { "a la papelera" } else { "omitidos" }
+        ));
+    }
+    if rep.skipped_young > 0 {
+        extras.push(format!("{} omitidos por antigüedad", rep.skipped_young));
+    }
+    if rep.excluded > 0 {
+        extras.push(format!("{} excluidos por patrón", rep.excluded));
+    }
+    if rep.errors.is_empty() && rep.dry_run {
+        extras.push("revisa la tabla de abajo · para aplicarlo, desmarca «Simular» y pulsa Organizar".to_string());
+    } else if rep.dry_run {
+        extras.push(format!("{} con errores (ver reporte)", rep.errors.len()));
+    }
+    if !extras.is_empty() {
+        out.push_str("\n");
+        out.push_str(&extras.join(" · "));
+    }
+    out
 }
 
 /// Notificación del sistema (toast de Windows).
@@ -750,6 +822,27 @@ impl eframe::App for App {
                 if let Some(msg) = &self.message {
                     ui.add_space(4.0);
                     ui.label(egui::RichText::new(msg).color(egui::Color32::LIGHT_BLUE));
+                }
+
+                // ---- Banner de resumen de la última corrida ----
+                if let Some(s) = &self.summary {
+                    ui.add_space(8.0);
+                    let color = if s.starts_with("✅") {
+                        egui::Color32::from_rgb(90, 205, 110)
+                    } else if s.starts_with("🔍") {
+                        egui::Color32::from_rgb(120, 180, 255)
+                    } else {
+                        egui::Color32::YELLOW
+                    };
+                    egui::Frame::default()
+                        .fill(egui::Color32::from_rgba_unmultiplied(255, 255, 255, 8))
+                        .stroke(egui::Stroke::new(1.0, color.gamma_multiply(0.6)))
+                        .rounding(6.0)
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.label(egui::RichText::new(s).color(color).size(14.0));
+                        });
                 }
 
                 // ---- Reporte ----
