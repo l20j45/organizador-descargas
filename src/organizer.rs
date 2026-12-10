@@ -740,73 +740,107 @@ pub fn get_folder_stats(folder: &Path) -> (usize, u64) {
     (count, total_size)
 }
 
-/// Dedup por contenido: indexa el hash de los archivos ya existentes en las
-/// carpetas de categoría y de cada archivo planeado; si el hash ya existe,
-/// el archivo se omite (duplicado) aunque el nombre sea distinto.
+/// Índice de hashes para el dedup: evita hashear el historial entero en cada
+/// corrida. Un archivo solo se hashea cuando se organiza por primera vez.
+pub const HASH_INDEX_FILE: &str = ".organizador_hashes.jsonl";
+
+#[derive(Serialize, Deserialize)]
+struct HashEntry {
+    /// hash SHA-256 en hex
+    h: String,
+    /// tamaño en bytes
+    s: u64,
+    /// ruta del archivo organizado
+    p: String,
+}
+
+/// Carga el índice; descarta entradas cuyo archivo ya no existe.
+/// Devuelve (hash→(), entradas vivas, había entradas muertas).
+fn load_hash_index(target: &Path) -> (HashMap<String, ()>, Vec<HashEntry>, bool) {
+    let mut map = HashMap::new();
+    let mut kept = Vec::new();
+    let mut had_stale = false;
+
+    if let Ok(content) = fs::read_to_string(target.join(HASH_INDEX_FILE)) {
+        for line in content.lines().filter(|l| !l.trim().is_empty()) {
+            match serde_json::from_str::<HashEntry>(line) {
+                Ok(e) => {
+                    if Path::new(&e.p).exists() {
+                        map.insert(e.h.clone(), ());
+                        kept.push(e);
+                    } else {
+                        had_stale = true;
+                    }
+                }
+                Err(_) => had_stale = true,
+            }
+        }
+    }
+    (map, kept, had_stale)
+}
+
+/// Reescribe el índice completo con las entradas vivas + las nuevas.
+fn save_hash_index(target: &Path, kept: &[HashEntry], new: &[HashEntry]) -> std::io::Result<()> {
+    let mut f = File::create(target.join(HASH_INDEX_FILE))?;
+    for e in kept.iter().chain(new.iter()) {
+        if let Ok(line) = serde_json::to_string(e) {
+            writeln!(f, "{}", line)?;
+        }
+    }
+    Ok(())
+}
+
+fn to_hex(bytes: &[u8; 32]) -> String {
+    let mut s = String::with_capacity(64);
+    for b in bytes {
+        s.push_str(&format!("{:02x}", b));
+    }
+    s
+}
+
+/// Dedup por contenido contra el índice persistente: solo hashea los archivos
+/// nuevos que se van a organizar (nunca el historial). Si el hash ya existe en
+/// el índice, el archivo se omite (duplicado) aunque el nombre sea distinto.
+/// Devuelve (hash por ruta de origen, entradas vivas del índice, había muertas).
 fn dedup_filter(
     target: &Path,
     plan: &mut Vec<PlanMove>,
     duplicates: &mut Vec<(String, PathBuf)>,
     progress: Option<Progress>,
-) {
-    let mut index: HashMap<[u8; 32], ()> = HashMap::new();
-
-    let cat_dirs: Vec<PathBuf> = category_names()
-        .into_iter()
-        .map(|c| target.join(c))
-        .chain(std::iter::once(target.join("Others")))
-        .chain(std::iter::once(target.join("directory")))
-        .collect();
-
-    let mut existing: Vec<PathBuf> = Vec::new();
-    for dir in &cat_dirs {
-        for e in WalkDir::new(dir).min_depth(1).into_iter().filter_map(|e| e.ok()) {
-            if e.file_type().is_file() {
-                existing.push(e.path().to_path_buf());
-            }
-        }
-    }
-
-    let total = existing.len() + plan.iter().filter(|m| !m.is_dir).count();
-    if total == 0 {
-        return;
-    }
-    let mut done = 0usize;
+) -> (HashMap<PathBuf, String>, Vec<HashEntry>, bool) {
+    let (mut index, kept, had_stale) = load_hash_index(target);
+    let total = plan.iter().filter(|m| !m.is_dir).count();    let mut done = 0usize;
     if let Some(p) = progress {
         p(done, total);
     }
 
-    for f in &existing {
-        if let Some(h) = file_hash(f) {
-            index.insert(h, ());
-        }
-        done += 1;
-        if let Some(p) = progress {
-            p(done, total);
-        }
-    }
-
+    let mut hash_by_from: HashMap<PathBuf, String> = HashMap::new();
     let mut filtered = Vec::with_capacity(plan.len());
+
     for m in plan.drain(..) {
         if m.is_dir {
             filtered.push(m);
             continue;
         }
         match file_hash(&m.from) {
-            Some(h) if index.contains_key(&h) => {
-                duplicates.push((
-                    m.from
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("?")
-                        .to_string(),
-                    m.from.clone(),
-                ));
-            }
             Some(h) => {
-                index.insert(h, ());
-                filtered.push(m);
+                let hex = to_hex(&h);
+                if index.contains_key(&hex) {
+                    duplicates.push((
+                        m.from
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("?")
+                            .to_string(),
+                        m.from.clone(),
+                    ));
+                } else {
+                    index.insert(hex.clone(), ());
+                    hash_by_from.insert(m.from.clone(), hex);
+                    filtered.push(m);
+                }
             }
+            // Demasiado grande para hashear (> MAX_HASH_SIZE): se mueve normal.
             None => filtered.push(m),
         }
         done += 1;
@@ -815,17 +849,26 @@ fn dedup_filter(
         }
     }
     *plan = filtered;
+    (hash_by_from, kept, had_stale)
 }
 
 pub fn run(target: &Path, opts: &Options, progress: Option<Progress>) -> Report {
     let (mut plan, mut duplicates, mut errors, skipped_young, excluded) = build_plan(target, opts);
 
+    let mut hash_by_from: HashMap<PathBuf, String> = HashMap::new();
+    let mut hash_kept: Vec<HashEntry> = Vec::new();
+    let mut hash_stale = false;
     if opts.dedup {
-        dedup_filter(target, &mut plan, &mut duplicates, progress);
+        let (by_from, kept, had_stale) =
+            dedup_filter(target, &mut plan, &mut duplicates, progress);
+        hash_by_from = by_from;
+        hash_kept = kept;
+        hash_stale = had_stale;
     }
 
     let mut moved: Vec<FileStat> = Vec::new();
     let mut rows: Vec<PlanRow> = Vec::new();
+    let mut hash_index_new: Vec<HashEntry> = Vec::new();
     let mut folders_moved = 0;
     let mut trashed = 0usize;
     let mut records: Vec<MoveRecord> = Vec::new();
@@ -890,6 +933,15 @@ pub fn run(target: &Path, opts: &Options, progress: Option<Progress>) -> Report 
                         size: m.size,
                         is_dir: m.is_dir,
                     });
+                    if opts.dedup {
+                        if let Some(hex) = hash_by_from.get(&m.from) {
+                            hash_index_new.push(HashEntry {
+                                h: hex.clone(),
+                                s: m.size,
+                                p: to.to_string_lossy().to_string(),
+                            });
+                        }
+                    }
                     if m.is_dir {
                         folders_moved += 1;
                     } else {
@@ -948,6 +1000,16 @@ pub fn run(target: &Path, opts: &Options, progress: Option<Progress>) -> Report 
                 ));
             }
             prune_log(target);
+        }
+
+        // Actualizar el índice de hashes con lo efectivamente movido.
+        if opts.dedup && (!hash_index_new.is_empty() || hash_stale) {
+            if let Err(e) = save_hash_index(target, &hash_kept, &hash_index_new) {
+                errors.push(format!(
+                    "No se pudo escribir el índice de hashes (dedup parcial): {}",
+                    e
+                ));
+            }
         }
     }
 

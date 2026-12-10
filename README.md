@@ -16,7 +16,11 @@ y bandeja del sistema. Binario único, sin dependencias externas.
 En la GUI:
 - **Simular (dry-run)** — analiza y muestra el reporte sin mover nada. Desmárcalo para organizar de verdad.
 - **Recursivo** — organiza también el contenido de subcarpetas; las que quedan vacías van a `directory`.
-- **Duplicados por hash** — si un archivo tiene el mismo contenido SHA-256 que otro ya organizado (aunque el nombre cambie), se omite. Con **"Duplicados → papelera"** además se mandan a la papelera para recuperar el espacio.
+- **Duplicados por hash** — compara por contenido SHA-256 usando un **índice
+  persistente** (`.organizador_hashes.jsonl`): cada archivo se hashea una sola
+  vez al organizarse, así que el dedup no re-hashea el historial en cada
+  corrida. Los archivos de más de 2 GB no se hashean (pasan con renombrado
+  único). Con **"Duplicados → papelera"** además se mandan a la papelera.
 - **Organizar por fecha** — crea subcarpetas `AAAA-MM` dentro de cada categoría.
 - **Antigüedad mínima** — solo organiza archivos con más de N días (0 = todo). Ideal para no tocar descargas recientes aún en uso.
 - **👁 Vigilar esta carpeta** — *watch mode*: detecta cambios en vivo y organiza 2 s después de que la carpeta se queda quieta. Hay icono en la **bandeja del sistema** con menú: Mostrar ventana / Organizar ahora / Vigilar carpeta / Salir.

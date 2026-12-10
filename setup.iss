@@ -2,7 +2,7 @@
 ; Compilar con: ISCC setup.iss
 
 #define MyAppName "Organizador de Descargas"
-#define MyAppVersion "0.4.0"
+#define MyAppVersion "0.4.1"
 #define MyAppExe "organizar_descargas.exe"
 #define MyAppGuid "{3922A019-5059-430F-9329-52B24A658E29}"
 
