@@ -24,8 +24,10 @@ pub fn is_autostart_enabled() -> bool {
 /// Activa o desactiva el arranque automático con Windows.
 pub fn set_autostart(enable: bool) -> Result<(), String> {
     let hkcu = winreg::RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
-    let key = hkcu
-        .open_subkey_with_flags(RUN_KEY, winreg::enums::KEY_WRITE | winreg::enums::KEY_READ)
+    // create_subkey abre la clave si existe y la crea si no (más robusto
+    // que abrir, por entornos donde la clave Run no existe todavía).
+    let (key, _) = hkcu
+        .create_subkey(RUN_KEY)
         .map_err(|e| e.to_string())?;
 
     if enable {
