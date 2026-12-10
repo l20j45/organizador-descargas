@@ -1,0 +1,875 @@
+//! Interfaz gráfica con egui: drag & drop real, preview (dry-run), undo,
+//! watch mode (organización automática en vivo) y bandeja del sistema.
+
+use eframe::egui;
+use notify::{RecommendedWatcher, RecursiveMode, Watcher};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver};
+use std::time::{Duration, Instant};
+
+use crate::organizer::{self, Options, Report};
+use crate::winreg as registry;
+
+const WATCH_QUIET: Duration = Duration::from_secs(2);
+const WATCH_COOLDOWN: Duration = Duration::from_secs(5);
+
+enum JobResult {
+    Done(Report),
+    Undo(String),
+    Dead,
+}
+
+#[derive(Serialize, Deserialize, Default, Clone, PartialEq)]
+#[serde(default)]
+struct GuiState {
+    path: String,
+    dry_run: bool,
+    recursive: bool,
+    dedup: bool,
+    dedup_to_trash: bool,
+    min_age_days: u64,
+    by_date: bool,
+    /// Arrancar oculto (bandeja) y vigilando — se activa con el toggle de auto-arranque.
+    start_hidden: bool,
+    /// Cerrar la ventana la minimiza a la bandeja (si hay vigilancia activa).
+    close_to_tray: bool,
+    /// Notificaciones del sistema cuando la vigilancia organiza algo.
+    notify: bool,
+}
+
+fn state_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("Organizador").join("gui.json"))
+}
+
+fn load_state() -> GuiState {
+    state_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_state(st: &GuiState) {
+    if let Some(p) = state_path() {
+        if let Some(dir) = p.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(st) {
+            let _ = std::fs::write(p, json);
+        }
+    }
+}
+
+struct TrayIds {
+    show: tray_icon::menu::MenuId,
+    hide: tray_icon::menu::MenuId,
+    organize: tray_icon::menu::MenuId,
+    watch: tray_icon::menu::MenuId,
+    quit: tray_icon::menu::MenuId,
+}
+
+struct App {
+    st: GuiState,
+    /// Contexto de egui para poder ocultar/mostrar la ventana desde on_close_event.
+    ctx: Option<egui::Context>,
+    force_quit: bool,
+    /// Auto-vigilar en la primera actualización (arranque oculto).
+    auto_watch_pending: bool,
+    initialized: bool,
+    running: bool,
+    result_rx: Option<Receiver<JobResult>>,
+    progress_rx: Option<Receiver<(usize, usize)>>,
+    progress: Option<(usize, usize)>,
+    report: Option<Report>,
+    message: Option<String>,
+    table_filter: String,
+
+    // Watch mode
+    watching: bool,
+    watched_path: String,
+    watcher: Option<RecommendedWatcher>,
+    watch_rx: Option<Receiver<()>>,
+    pending_since: Option<Instant>,
+    cooldown_until: Instant,
+
+    // Bandeja
+    tray: Option<tray_icon::TrayIcon>,
+    tray_ids: Option<TrayIds>,
+    watch_item: Option<tray_icon::menu::CheckMenuItem>,
+
+    // Estado de integraciones (leído del registro al arrancar)
+    autostart_checked: bool,
+    ctxmenu_checked: bool,
+    job_auto: bool,
+}
+
+impl App {
+    fn new(mut st: GuiState, initial: Option<PathBuf>) -> Self {
+        let auto_watch = initial.is_none() && st.start_hidden;
+        if let Some(p) = &initial {
+            st.path = p.to_string_lossy().to_string();
+        }
+        if st.path.is_empty() {
+            st.path = dirs::download_dir()
+                .map(|d| d.to_string_lossy().to_string())
+                .unwrap_or_default();
+        }
+        if !st.dry_run && !st.recursive && !st.by_date && st.min_age_days == 0 {
+            // Primera ejecución: valores iniciales razonables.
+            st.dry_run = true;
+            st.dedup = true;
+        }
+
+        Self {
+            st,
+            ctx: None,
+            force_quit: false,
+            auto_watch_pending: auto_watch,
+            initialized: false,
+            running: false,
+            result_rx: None,
+            progress_rx: None,
+            progress: None,
+            report: None,
+            message: None,
+            table_filter: String::new(),
+            watching: false,
+            watched_path: String::new(),
+            watcher: None,
+            watch_rx: None,
+            pending_since: None,
+            cooldown_until: Instant::now(),
+            tray: None,
+            tray_ids: None,
+            watch_item: None,
+            autostart_checked: registry::is_autostart_enabled(),
+            ctxmenu_checked: registry::is_context_menu_enabled(),
+            job_auto: false,
+        }
+    }
+
+    fn target(&self) -> PathBuf {
+        PathBuf::from(self.st.path.trim().trim_matches('"'))
+    }
+
+    fn persist(&self) {
+        save_state(&self.st);
+    }
+
+    // ---------- Watch mode ----------
+
+    fn set_watching(&mut self, on: bool) {
+        if on {
+            let path = self.target();
+            if !path.is_dir() {
+                self.message = Some("⚠ No se puede vigilar: la ruta no es un directorio válido".into());
+                return;
+            }
+            let (tx, rx) = channel::<()>();
+            let watcher = match notify::recommended_watcher(
+                move |res: Result<notify::Event, notify::Error>| {
+                    if res.is_ok() {
+                        let _ = tx.send(());
+                    }
+                },
+            ) {
+                Ok(w) => w,
+                Err(e) => {
+                    self.message = Some(format!("⚠ No se pudo iniciar la vigilancia: {}", e));
+                    return;
+                }
+            };
+            let mut watcher = watcher;
+            if let Err(e) = watcher.watch(&path, RecursiveMode::NonRecursive) {
+                self.message = Some(format!("⚠ No se pudo vigilar la carpeta: {}", e));
+                return;
+            }
+            self.watcher = Some(watcher);
+            self.watch_rx = Some(rx);
+            self.watched_path = self.st.path.clone();
+            self.watching = true;
+            self.pending_since = None;
+            self.message =
+                Some("👁 Vigilancia activada: se organizará automáticamente al detectar cambios".into());
+        } else {
+            self.watcher = None;
+            self.watch_rx = None;
+            self.watching = false;
+            self.pending_since = None;
+        }
+        if let Some(item) = &self.watch_item {
+            item.set_checked(on);
+        }
+    }
+
+    fn poll_watch(&mut self, ctx: &egui::Context) {
+        if !self.watching {
+            return;
+        }
+
+        // La carpeta cambió: re-apuntar el watcher.
+        if self.watched_path != self.st.path {
+            self.set_watching(false);
+            self.set_watching(true);
+        }
+
+        if let Some(rx) = &self.watch_rx {
+            while let Ok(_) = rx.try_recv() {
+                if !self.running && Instant::now() >= self.cooldown_until && self.pending_since.is_none() {
+                    self.pending_since = Some(Instant::now());
+                }
+            }
+        }
+
+        // Espera a que la carpeta esté 2 s sin cambios y organiza.
+        if let Some(p) = self.pending_since {
+            if !self.running && p.elapsed() >= WATCH_QUIET {
+                self.pending_since = None;
+                self.message = Some("👁 Cambios detectados: organizando…".into());
+                self.start_job_with(false, true);
+            }
+        }
+
+        ctx.request_repaint_after(Duration::from_millis(300));
+    }
+
+    // ---------- Bandeja ----------
+
+    fn ensure_tray(&mut self) {
+        if self.tray.is_some() {
+            return;
+        }
+        use tray_icon::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+
+        let icon_rgba = tray_icon_rgba();
+        let Ok(icon) = tray_icon::Icon::from_rgba(icon_rgba, 32, 32) else {
+            return;
+        };
+
+        let menu = Menu::new();
+        let m_show = MenuItem::new("Mostrar ventana", true, None);
+        let m_hide = MenuItem::new("Ocultar ventana", true, None);
+        let m_organize = MenuItem::new("Organizar ahora", true, None);
+        let m_watch = CheckMenuItem::new("Vigilar carpeta", true, false, None);
+        let m_quit = MenuItem::new("Salir", true, None);
+        let ids = TrayIds {
+            show: m_show.id().clone(),
+            hide: m_hide.id().clone(),
+            organize: m_organize.id().clone(),
+            watch: m_watch.id().clone(),
+            quit: m_quit.id().clone(),
+        };
+        self.watch_item = Some(m_watch.clone());
+        let _ = menu.append_items(&[
+            &m_show,
+            &m_hide,
+            &m_organize,
+            &m_watch,
+            &PredefinedMenuItem::separator(),
+            &m_quit,
+        ]);
+
+        let tray = match tray_icon::TrayIconBuilder::new()
+            .with_menu(Box::new(menu))
+            .with_icon(icon)
+            .with_tooltip("Organizador de Descargas")
+            .build()
+        {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+
+        self.tray = Some(tray);
+        self.tray_ids = Some(ids);
+    }
+
+    fn poll_tray(&mut self, ctx: &egui::Context) {
+        use tray_icon::menu::MenuEvent;
+        let mut action: Option<u8> = None; // 0=show 1=hide 2=organize 3=watch 4=quit
+        while let Ok(ev) = MenuEvent::receiver().try_recv() {
+            let Some(ids) = self.tray_ids.as_ref() else { continue };
+            if ev.id == ids.show {
+                action = Some(0);
+            } else if ev.id == ids.hide {
+                action = Some(1);
+            } else if ev.id == ids.organize {
+                action = Some(2);
+            } else if ev.id == ids.watch {
+                action = Some(3);
+            } else if ev.id == ids.quit {
+                action = Some(4);
+            }
+        }
+        match action {
+            Some(0) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+            Some(1) => {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+            }
+            Some(2) => {
+                if !self.running {
+                    self.start_job_with(false, false);
+                }
+            }
+            Some(3) => {
+                self.set_watching(!self.watching);
+            }
+            Some(4) => {
+                self.persist();
+                self.force_quit = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+            _ => {}
+        }
+    }
+
+    // ---------- Trabajos ----------
+
+    fn start_job_with(&mut self, dry_run: bool, auto: bool) {
+        let target = self.target();
+        if !target.is_dir() {
+            return;
+        }
+        self.job_auto = auto;
+        let opts = Options {
+            dry_run,
+            recursive: self.st.recursive,
+            dedup: self.st.dedup,
+            dedup_to_trash: self.st.dedup_to_trash,
+            min_age_days: self.st.min_age_days,
+            by_date: self.st.by_date,
+        };
+        let (tx, rx) = channel();
+        let (ptx, prx) = channel();
+        self.result_rx = Some(rx);
+        self.progress_rx = Some(prx);
+        self.progress = Some((0, 0));
+        self.running = true;
+        self.message = None;
+
+        std::thread::spawn(move || {
+            let cb = move |d: usize, t: usize| {
+                let _ = ptx.send((d, t));
+            };
+            let rep = organizer::run(&target, &opts, Some(&cb));
+            let _ = tx.send(JobResult::Done(rep));
+        });
+    }
+
+    fn start_undo(&mut self) {
+        let target = self.target();
+        let (tx, rx) = channel();
+        self.result_rx = Some(rx);
+        self.running = true;
+        self.message = None;
+
+        std::thread::spawn(move || {
+            let msg = match organizer::undo_last_run(&target) {
+                Ok((n, warns)) => {
+                    let mut m = format!("↩ Se deshicieron {} movimientos.", n);
+                    if !warns.is_empty() {
+                        m.push_str(&format!("\nAvisos:\n- {}", warns.join("\n- ")));
+                    }
+                    m
+                }
+                Err(e) => format!("No se pudo deshacer: {}", e),
+            };
+            let _ = tx.send(JobResult::Undo(msg));
+        });
+    }
+
+    fn poll_jobs(&mut self) {
+        // Progreso
+        if self.progress_rx.is_some() {
+            let mut last = self.progress;
+            let mut dead = false;
+            {
+                let rx = self.progress_rx.as_ref().unwrap();
+                loop {
+                    match rx.try_recv() {
+                        Ok(p) => last = Some(p),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            dead = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            self.progress = last;
+            if dead {
+                self.progress_rx = None;
+            }
+        }
+
+        // Resultado
+        let mut result: Option<JobResult> = None;
+        if self.result_rx.is_some() {
+            let rx = self.result_rx.as_ref().unwrap();
+            loop {
+                match rx.try_recv() {
+                    Ok(r) => result = Some(r),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        result = Some(JobResult::Dead);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(r) = result {
+            self.running = false;
+            self.result_rx = None;
+            self.progress_rx = None;
+            self.progress = None;
+            self.cooldown_until = Instant::now() + WATCH_COOLDOWN;
+            match r {
+                JobResult::Done(rep) => {
+                    // Notificación solo para corridas automáticas del watch mode.
+                    if self.job_auto
+                        && self.st.notify
+                        && !rep.dry_run
+                        && rep.moved.len() + rep.folders_moved > 0
+                    {
+                        send_notification(
+                            "Organizador de Descargas",
+                            &format!(
+                                "✅ Se organizaron {} archivos y {} carpetas",
+                                rep.moved.len(),
+                                rep.folders_moved
+                            ),
+                        );
+                    }
+                    self.report = Some(rep);
+                }
+                JobResult::Undo(msg) => {
+                    self.message = Some(msg);
+                    self.report = None;
+                }
+                JobResult::Dead => {}
+            }
+        }
+    }
+}
+
+/// Icono simple (carpeta ámbar) para la bandeja del sistema.
+fn tray_icon_rgba() -> Vec<u8> {
+    let (w, h) = (32u32, 32u32);
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    let set = |rgba: &mut [u8], x: u32, y: u32, c: [u8; 3], a: u8| {
+        let i = ((y * w + x) * 4) as usize;
+        rgba[i..i + 4].copy_from_slice(&[c[0], c[1], c[2], a]);
+    };
+    for y in 10..28 {
+        for x in 2..30 {
+            set(&mut rgba, x, y, [235, 175, 60], 255);
+        }
+    }
+    for y in 6..10 {
+        for x in 2..16 {
+            set(&mut rgba, x, y, [235, 175, 60], 255);
+        }
+    }
+    for y in 10..28 {
+        for x in 2..6 {
+            set(&mut rgba, x, y, [255, 205, 110], 255);
+        }
+    }
+    rgba
+}
+
+/// Notificación del sistema (toast de Windows).
+fn send_notification(summary: &str, body: &str) {
+    let _ = notify_rust::Notification::new()
+        .summary(summary)
+        .body(body)
+        .timeout(notify_rust::Timeout::from(Duration::from_secs(5)))
+        .show();
+}
+
+fn open_config() {    if let Some(path) = organizer::config_file_path() {
+        let arg = path.to_string_lossy().to_string();
+        let _ = std::process::Command::new("cmd")
+            .args(["/C", "start", "", &arg])
+            .spawn();
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // ---- Cerrar la ventana: a la bandeja si hay vigilancia (o close_to_tray) ----
+        if ctx.input(|i| i.viewport().close_requested())
+            && !self.force_quit
+            && (self.watching || self.st.close_to_tray)
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        }
+
+        if self.ctx.is_none() {
+            self.ctx = Some(ctx.clone());
+        }
+
+        // Arranque oculto: activar la vigilancia en el primer frame.
+        if self.auto_watch_pending {
+            self.auto_watch_pending = false;
+            self.initialized = true;
+            self.set_watching(true);
+        }
+
+        self.ensure_tray();
+        self.poll_tray(ctx);
+        self.poll_jobs();
+
+        // ---- Drag & drop de archivos/carpetas desde el explorador ----
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        if let Some(f) = dropped.iter().find_map(|f| f.path.clone()) {
+            let dir = if f.is_dir() {
+                Some(f.clone())
+            } else {
+                f.parent().map(Path::to_path_buf)
+            };
+            if let Some(d) = dir {
+                self.st.path = d.to_string_lossy().to_string();
+                self.message = None;
+                self.persist();
+            }
+        }
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.vertical(|ui| {
+                ui.add_space(8.0);
+                ui.heading("🗂 Organizador de Descargas");
+                ui.add_space(8.0);
+
+                // ---- Ruta ----
+                ui.horizontal(|ui| {
+                    ui.label("Carpeta:");
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.st.path)
+                            .desired_width(ui.available_width() - 340.0),
+                    );
+                    if resp.changed() {
+                        self.report = None;
+                        self.persist();
+                    }
+                    if ui.button("Examinar…").clicked() {
+                        if let Some(dir) = rfd::FileDialog::new()
+                            .set_title("Elige la carpeta a organizar")
+                            .pick_folder()
+                        {
+                            self.st.path = dir.to_string_lossy().to_string();
+                            self.report = None;
+                            self.persist();
+                        }
+                    }
+                    if ui.button("⚙ config.toml").clicked() {
+                        open_config();
+                    }
+                    if ui.button("↻ Recargar").clicked() {
+                        organizer::reload_config();
+                        self.message =
+                            Some("⚙ Configuración recargada desde organizador.toml".into());
+                    }
+                });
+                ui.label(
+                    egui::RichText::new("💡 Arrastra una carpeta aquí desde el explorador de archivos")
+                        .small()
+                        .weak(),
+                );
+                ui.add_space(8.0);
+
+                // ---- Opciones ----
+                let mut st = self.st.clone();
+                ui.checkbox(&mut st.dry_run, "Simular (dry-run, no mueve nada)");
+                ui.checkbox(&mut st.recursive, "Recursivo (organizar dentro de subcarpetas)");
+                ui.checkbox(&mut st.dedup, "Detectar duplicados por hash (SHA-256)");
+                ui.add_enabled_ui(st.dedup, |ui| {
+                    ui.checkbox(&mut st.dedup_to_trash, "Duplicados → enviar a la papelera");
+                });
+                ui.checkbox(
+                    &mut st.by_date,
+                    "Organizar por fecha (carpeta AAAA-MM dentro de la categoría)",
+                );
+                ui.horizontal(|ui| {
+                    ui.label("Antigüedad mínima:");
+                    ui.add(
+                        egui::DragValue::new(&mut st.min_age_days)
+                            .range(0..=3650)
+                            .suffix(" días"),
+                    );
+                    ui.label("(0 = organizar todo)");
+                });
+                if st != self.st {
+                    self.st = st;
+                    self.persist();
+                }
+                let mut st = self.st.clone();
+                ui.checkbox(&mut st.close_to_tray, "Cerrar → minimizar a la bandeja");
+                ui.checkbox(&mut st.notify, "Notificar al organizar automáticamente");
+                if st != self.st {
+                    self.st = st;
+                    self.persist();
+                }
+
+                // ---- Integración con Windows ----
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new("🪟 Integración con Windows")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let mut auto = self.autostart_checked;
+                            if ui
+                                .checkbox(&mut auto, "Iniciar con Windows (oculto y vigilando)")
+                                .changed()
+                            {
+                                match registry::set_autostart(auto) {
+                                    Ok(()) => {
+                                        self.autostart_checked = auto;
+                                        self.st.start_hidden = auto;
+                                        self.persist();
+                                        self.message = Some(if auto {
+                                            "🚀 Auto-arranque activado: arrancará oculto y vigilando".into()
+                                        } else {
+                                            "🚀 Auto-arranque desactivado".into()
+                                        });
+                                    }
+                                    Err(e) => {
+                                        self.message = Some(format!("⚠ No se pudo configurar: {}", e))
+                                    }
+                                }
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            let mut ctxm = self.ctxmenu_checked;
+                            if ui
+                                .checkbox(
+                                    &mut ctxm,
+                                    "Clic derecho en carpeta: «Organizar con Organizador»",
+                                )
+                                .changed()
+                            {
+                                match registry::set_context_menu(ctxm) {
+                                    Ok(()) => {
+                                        self.ctxmenu_checked = ctxm;
+                                        self.message = Some(if ctxm {
+                                            "📁 Menú contextual instalado".into()
+                                        } else {
+                                            "📁 Menú contextual eliminado".into()
+                                        });
+                                    }
+                                    Err(e) => {
+                                        self.message = Some(format!("⚠ No se pudo configurar: {}", e))
+                                    }
+                                }
+                            }
+                        });
+                    });
+
+                ui.add_space(8.0);
+
+                // ---- Botones ----
+                let valid = self.target().is_dir();
+                ui.add_enabled_ui(valid && !self.running, |ui| {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(if self.st.dry_run {
+                                    "🔍 Analizar"
+                                } else {
+                                    "🚀 Organizar"
+                                })
+                                .min_size(egui::vec2(140.0, 32.0)),
+                            )
+                            .clicked()
+                        {
+                            self.start_job_with(self.st.dry_run, false);
+                        }
+                        if ui.button("↩ Deshacer última corrida").clicked() {
+                            self.start_undo();
+                        }
+                    });
+                });
+                if !valid {
+                    ui.label(
+                        egui::RichText::new("⚠ La ruta no es un directorio válido")
+                            .color(egui::Color32::YELLOW),
+                    );
+                }
+
+                // ---- Watch mode ----
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if self.watching {
+                        if ui
+                            .add(
+                                egui::Button::new("⏹ Detener vigilancia")
+                                    .min_size(egui::vec2(170.0, 28.0)),
+                            )
+                            .clicked()
+                        {
+                            self.set_watching(false);
+                        }
+                        ui.label(
+                            egui::RichText::new(
+                                "👁 Vigilando: se organiza automáticamente 2 s después de cada cambio",
+                            )
+                            .color(egui::Color32::from_rgb(120, 220, 120)),
+                        );
+                    } else if ui
+                        .add(
+                            egui::Button::new("👁 Vigilar esta carpeta")
+                                .min_size(egui::vec2(170.0, 28.0)),
+                        )
+                        .clicked()
+                    {
+                        self.set_watching(true);
+                    }
+                });
+
+                // ---- Estado ----
+                ui.add_space(8.0);
+                if self.running {
+                    ui.horizontal(|ui| {
+                        ui.add(egui::Spinner::new().size(18.0));
+                        if let Some((d, t)) = self.progress {
+                            if t > 0 {
+                                ui.add(
+                                    egui::ProgressBar::new(d as f32 / t as f32)
+                                        .show_percentage()
+                                        .desired_width(240.0),
+                                );
+                            }
+                        }
+                        ui.label("Procesando…");
+                    });
+                }
+                if let Some(msg) = &self.message {
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(msg).color(egui::Color32::LIGHT_BLUE));
+                }
+
+                // ---- Reporte ----
+                if let Some(rep) = &self.report {
+                    ui.add_space(12.0);
+                    let title = if rep.dry_run {
+                        "RESULTADO (SIMULACIÓN — nada se movió)"
+                    } else {
+                        "RESULTADO"
+                    };
+                    ui.separator();
+                    ui.heading(title);
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("🔎 Filtrar:");
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.table_filter)
+                                .desired_width(300.0)
+                                .hint_text("nombre, categoría…"),
+                        );
+                    });
+
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        // ---- Tabla de movimientos ----
+                        let n_moves = rep.moves.len();
+                        egui::CollapsingHeader::new(format!("📊 Movimientos ({})", n_moves))
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                egui::Grid::new("tabla_movimientos")
+                                    .striped(true)
+                                    .show(ui, |ui| {
+                                        ui.strong("Cat.");
+                                        ui.strong("Tamaño");
+                                        ui.strong("Origen");
+                                        ui.strong("");
+                                        ui.strong("Destino");
+                                        ui.end_row();
+
+                                        let filtro = self.table_filter.to_lowercase();
+                                        for row in &rep.moves {
+                                            if !filtro.is_empty()
+                                                && !row.from.to_lowercase().contains(&filtro)
+                                                && !row.to.to_lowercase().contains(&filtro)
+                                                && !row.category.to_lowercase().contains(&filtro)
+                                            {
+                                                continue;
+                                            }
+                                            ui.label(&row.category);
+                                            ui.label(organizer::format_size(row.size).trim().to_string());
+                                            ui.label(
+                                                egui::RichText::new(&row.from)
+                                                    .monospace()
+                                                    .size(11.0),
+                                            );
+                                            ui.label("→");
+                                            ui.label(
+                                                egui::RichText::new(&row.to)
+                                                    .monospace()
+                                                    .size(11.0),
+                                            );
+                                            ui.end_row();
+                                        }
+                                    });
+                                if n_moves == 0 {
+                                    ui.label("Sin movimientos.");
+                                }
+                            });
+
+                        // ---- Reporte de texto ----
+                        egui::CollapsingHeader::new("📋 Resumen de texto")
+                            .default_open(false)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(organizer::format_report(rep).join("\n"))
+                                        .monospace()
+                                        .size(12.0),
+                                );
+                            });
+                    });
+                }
+            });
+        });
+
+        self.poll_watch(ctx);
+
+        if self.running {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+    }
+}
+
+pub fn run_gui(initial: Option<PathBuf>) -> eframe::Result {
+    let st = load_state();
+    let start_hidden = st.start_hidden && initial.is_none();
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Organizador de Descargas")
+            .with_inner_size([900.0, 780.0])
+            .with_drag_and_drop(true)
+            .with_icon(load_window_icon())
+            .with_visible(!start_hidden),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "Organizador de Descargas",
+        options,
+        Box::new(move |_cc| Ok(Box::new(App::new(st, initial)))),
+    )
+}
+
+/// Icono de la ventana (carpeta ámbar, generado en memoria).
+fn load_window_icon() -> egui::IconData {
+    let rgba = tray_icon_rgba();
+    egui::IconData {
+        width: 32,
+        height: 32,
+        rgba,
+    }
+}
+
+
