@@ -81,5 +81,9 @@ cargo build --release
 cargo test
 ```
 
-Cada tag `v*` genera una release con el `.exe` compilado vía GitHub Actions.
+Para el instalador: `& "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe" setup.iss`
+(produce `installer/OrganizadorDescargas-Setup-*.exe`).
+
+Cada tag `v*` genera una release con el `.exe` portable **y el instalador**
+vía GitHub Actions.
 

@@ -23,9 +23,21 @@ jobs:
       - name: Probar
         run: cargo test
 
+      - name: Instalar Inno Setup
+        run: choco install innosetup -y --no-progress
+
+      - name: Compilar instalador
+        run: '& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" setup.iss'
+
       - name: Publicar release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: target/release/organizar_descargas.exe
+          files: |
+            target/release/organizar_descargas.exe
+            installer/OrganizadorDescargas-Setup-*.exe
           generate_release_notes: true
+          body: |
+            Descarga **OrganizadorDescargas-Setup-*.exe** para instalar
+            (con accesos directos y desinstalador), o el `.exe` suelto
+            como versión portable.
