@@ -461,9 +461,9 @@ impl App {
                     // el watch mode no abre ventanas cada pocos minutos).
                     if !self.job_auto {
                         if let Some(p) = &self.report.as_ref().and_then(|r| r.html_path.clone()) {
-                            let _ = std::process::Command::new("cmd")
-                                .args(["/C", "start", "", p])
-                                .spawn();
+                            open_html(p);
+                            self.message =
+                                Some(format!("📄 Reporte HTML generado y abierto: {}", p));
                         }
                     }
                 }
@@ -575,6 +575,12 @@ fn send_notification(summary: &str, body: &str) {
         .body(body)
         .timeout(notify_rust::Timeout::from(Duration::from_secs(5)))
         .show();
+}
+
+fn open_html(path: &str) {
+    // explorer.exe respeta la asociación de archivos de forma fiable,
+    // incluso con nombres de archivo que empiezan por punto.
+    let _ = std::process::Command::new("explorer.exe").arg(path).spawn();
 }
 
 fn open_config() {    if let Some(path) = organizer::config_file_path() {
@@ -886,6 +892,11 @@ impl eframe::App for App {
                                 .desired_width(300.0)
                                 .hint_text("nombre, categoría…"),
                         );
+                        if ui.button("🌐 Abrir reporte HTML").clicked() {
+                            if let Some(p) = &rep.html_path {
+                                open_html(p);
+                            }
+                        }
                     });
 
                     egui::ScrollArea::vertical().show(ui, |ui| {
